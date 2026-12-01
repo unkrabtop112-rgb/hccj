@@ -9,14 +9,1233 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Unpack ShakeFall.zip
+      - name: Write ShakeFall project files
         run: |
-          test -f ShakeFall.zip
-          mkdir -p src
-          unzip -q ShakeFall.zip -d src
-          ls src
+          set -e
+          mkdir -p proj
+          cd proj
+          mkdir -p 'app'
+          cat > 'app/build.gradle' <<'__EOF__'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.hackingeverything.shakefall'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.hackingeverything.shakefall'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_1_8
+                  targetCompatibility JavaVersion.VERSION_1_8
+              }
+          }
+
+          dependencies {
+              // Real Xposed classes come from LSPosed at runtime, so the stub must not be packaged.
+              compileOnly project(':xposed-stub')
+              // Physics engine, packaged into the module APK.
+              implementation 'org.jbox2d:jbox2d-library:2.2.1.1'
+          }
+          __EOF__
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name">
+
+                  <meta-data android:name="xposedmodule" android:value="true" />
+                  <meta-data android:name="xposeddescription" android:value="@string/xposed_description" />
+                  <meta-data android:name="xposedminversion" android:value="82" />
+                  <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          __EOF__
+          mkdir -p 'app/src/main/assets'
+          cat > 'app/src/main/assets/xposed_init' <<'__EOF__'
+          com.hackingeverything.shakefall.LauncherHook
+          __EOF__
+          mkdir -p 'app/src/main/java/com/hackingeverything/shakefall'
+          cat > 'app/src/main/java/com/hackingeverything/shakefall/Config.java' <<'__EOF__'
+          package com.hackingeverything.shakefall;
+
+          /**
+           * Every tunable value lives here. Do not reference Xposed classes from this file:
+           * it is also loaded by MainActivity in the module's own process.
+           *
+           * Provenance:
+           *  TARGET_PACKAGE   - package name of HiOS Launcher as listed on APKMirror (com.transsion.hilauncher).
+           *  Everything else  - my own defaults, UNCALIBRATED on a real Tecno Spark 20 Pro.
+           */
+          final class Config {
+              private Config() {
+              }
+
+              static final String TARGET_PACKAGE = "com.transsion.hilauncher";
+              static final String ACTION_TRIGGER = "com.hackingeverything.shakefall.TRIGGER";
+
+              /** One gesture toggles the effect: shake this long (ms) without a longer pause... */
+              static final long SHAKE_DURATION_MS = 500L;
+              /** ...where a pause in shaking longer than this ends the gesture. */
+              static final long SHAKE_GAP_MS = 350L;
+              /** Deviation of |acceleration| from 1 g, in m/s^2, that counts as a shake sample (lower = lighter shake). */
+              static final float SHAKE_THRESHOLD = 5.0f;
+              /** After a toggle (and after resume) the phone must be calm this long before the next gesture counts. */
+              static final long SHAKE_CALM_MS = 500L;
+
+              /** Length of the return animation. */
+              static final long RETURN_MS = 450L;
+              /** A test trigger from the module app waits this long for the launcher to come to the foreground. */
+              static final long PENDING_TRIGGER_MS = 15000L;
+
+              /** Upper bound of simulated icons. */
+              static final int MAX_BODIES = 80;
+              /** Physics scale: pixels per meter. */
+              static final float PPM = 100f;
+              /** Multiplier on real gravity, makes the pile fall a bit faster. */
+              static final float GRAVITY_SCALE = 1.6f;
+          }
+          __EOF__
+          mkdir -p 'app/src/main/java/com/hackingeverything/shakefall'
+          cat > 'app/src/main/java/com/hackingeverything/shakefall/FallingIconsEffect.java' <<'__EOF__'
+          package com.hackingeverything.shakefall;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.os.SystemClock;
+          import android.view.Choreographer;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.FrameLayout;
+
+          import org.jbox2d.collision.shapes.PolygonShape;
+          import org.jbox2d.common.Vec2;
+          import org.jbox2d.dynamics.Body;
+          import org.jbox2d.dynamics.BodyDef;
+          import org.jbox2d.dynamics.BodyType;
+          import org.jbox2d.dynamics.FixtureDef;
+          import org.jbox2d.dynamics.World;
+
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Random;
+
+          /**
+           * Snapshots the home screen icons into bitmaps, hides the real views, lets the bitmaps fall in a Box2D
+           * world on a full-screen overlay, then animates them back and restores the real views.
+           * Main thread only. World coordinates: pixels / PPM, y points down, matching screen coordinates.
+           */
+          final class FallingIconsEffect implements Choreographer.FrameCallback {
+
+              interface Callback {
+                  void onFinished();
+              }
+
+              private static final float STEP = 1f / 60f;
+
+              private final Activity activity;
+              private final ViewGroup decor;
+              private final Callback callback;
+              private final List<IconScanner.Icon> icons = new ArrayList<>();
+              private final List<Body> bodies = new ArrayList<>();
+              private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+              private final Random rnd = new Random();
+              private final Vec2 gravity = new Vec2(0f, ShakeMath.G * Config.GRAVITY_SCALE);
+
+              private World world;
+              private OverlayView overlay;
+              private int screenW;
+              private int screenH;
+              private float targetGx = 0f;
+              private float targetGy = ShakeMath.G * Config.GRAVITY_SCALE;
+              private boolean returning;
+              private boolean finished;
+              private long startMs;
+              private long returnStartMs;
+              private long lastNs;
+              private float accumulator;
+              private float returnT;
+              private float[] retX;
+              private float[] retY;
+              private float[] retA;
+
+              FallingIconsEffect(Activity activity, Callback callback) {
+                  this.activity = activity;
+                  this.decor = (ViewGroup) activity.getWindow().getDecorView();
+                  this.callback = callback;
+              }
+
+              /** @return false when nothing was started (no icons found or failure); state is cleaned up. */
+              boolean start() {
+                  try {
+                      int w = decor.getWidth();
+                      int h = decor.getHeight();
+                      if (w <= 0 || h <= 0) {
+                          finish();
+                          return false;
+                      }
+                      int[] loc = new int[2];
+                      decor.getLocationOnScreen(loc);
+                      icons.addAll(IconScanner.scan(decor, loc[0], loc[1], Config.MAX_BODIES));
+                      if (icons.isEmpty()) {
+                          Xlog.i("no icons matched (BubbleTextView/FolderIcon in CellLayout/Hotseat). View tree:\n"
+                                  + IconScanner.dump(decor, 200));
+                          finish();
+                          return false;
+                      }
+                      Xlog.i("simulating " + icons.size() + " icons, screen " + w + "x" + h);
+                      screenW = w;
+                      screenH = h;
+                      buildWorld(w, h);
+                      overlay = new OverlayView(activity);
+                      for (IconScanner.Icon ic : icons) {
+                          ic.view.setAlpha(0f);
+                      }
+                      decor.addView(overlay, new FrameLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                      startMs = SystemClock.uptimeMillis();
+                      Choreographer.getInstance().postFrameCallback(this);
+                      return true;
+                  } catch (Throwable t) {
+                      Xlog.e("start failed", t);
+                      finish();
+                      return false;
+                  }
+              }
+
+              /** Gravity in screen coordinates, m/s^2 (not yet multiplied by GRAVITY_SCALE). */
+              void setGravity(float gx, float gy) {
+                  targetGx = gx * Config.GRAVITY_SCALE;
+                  targetGy = gy * Config.GRAVITY_SCALE;
+              }
+
+              private void buildWorld(int w, int h) {
+                  final float ppm = Config.PPM;
+                  world = new World(new Vec2(gravity.x, gravity.y));
+                  float wm = w / ppm;
+                  float hm = h / ppm;
+                  float t = 5f; // wall half thickness, meters
+                  float tall = hm * 3f;
+                  addWall(wm / 2f, hm + t, wm, t);          // floor, top face at y = hm
+                  addWall(-t, hm / 2f - tall / 2f, t, tall); // left wall
+                  addWall(wm + t, hm / 2f - tall / 2f, t, tall); // right wall
+                  addWall(wm / 2f, -t, wm, t);              // ceiling, bottom face at y = 0 (top screen edge)
+
+                  for (IconScanner.Icon ic : icons) {
+                      BodyDef bd = new BodyDef();
+                      bd.type = BodyType.DYNAMIC;
+                      float sx = Math.min(Math.max(ic.cx, ic.w / 2f), w - ic.w / 2f);
+                      float sy = Math.min(Math.max(ic.cy, ic.h / 2f), h - ic.h / 2f);
+                      bd.position.set(sx / ppm, sy / ppm);
+                      bd.angularDamping = 0.25f;
+                      bd.linearDamping = 0.03f;
+                      Body body = world.createBody(bd);
+                      PolygonShape shape = new PolygonShape();
+                      shape.setAsBox(ic.w / ppm / 2f * 0.92f, ic.h / ppm / 2f * 0.92f);
+                      FixtureDef fd = new FixtureDef();
+                      fd.shape = shape;
+                      fd.density = 1f;
+                      fd.friction = 0.45f;
+                      fd.restitution = 0.25f;
+                      body.createFixture(fd);
+                      body.setLinearVelocity(new Vec2((rnd.nextFloat() - 0.5f) * 1.5f, rnd.nextFloat() * 0.5f));
+                      body.setAngularVelocity((rnd.nextFloat() - 0.5f) * 3f);
+                      bodies.add(body);
+                  }
+              }
+
+              private void addWall(float cx, float cy, float halfW, float halfH) {
+                  BodyDef bd = new BodyDef();
+                  bd.type = BodyType.STATIC;
+                  bd.position.set(cx, cy);
+                  Body b = world.createBody(bd);
+                  PolygonShape s = new PolygonShape();
+                  s.setAsBox(halfW, halfH);
+                  FixtureDef fd = new FixtureDef();
+                  fd.shape = s;
+                  fd.friction = 0.5f;
+                  fd.restitution = 0.15f;
+                  b.createFixture(fd);
+              }
+
+              @Override
+              public void doFrame(long frameTimeNanos) {
+                  if (finished) {
+                      return;
+                  }
+                  try {
+                      if (activity.isFinishing()) {
+                          finish();
+                          return;
+                      }
+                      if (lastNs == 0L) {
+                          lastNs = frameTimeNanos;
+                      }
+                      float dt = (frameTimeNanos - lastNs) / 1e9f;
+                      lastNs = frameTimeNanos;
+                      if (dt < 0f) {
+                          dt = 0f;
+                      }
+                      if (dt > 1f / 30f) {
+                          dt = 1f / 30f;
+                      }
+                      long now = SystemClock.uptimeMillis();
+                      if (!returning) {
+                          gravity.x += (targetGx - gravity.x) * 0.2f;
+                          gravity.y += (targetGy - gravity.y) * 0.2f;
+                          world.setGravity(gravity);
+                          accumulator += dt;
+                          while (accumulator >= STEP) {
+                              world.step(STEP, 8, 3);
+                              accumulator -= STEP;
+                          }
+                          keepInside();
+                      } else {
+                          float t = (now - returnStartMs) / (float) Config.RETURN_MS;
+                          if (t >= 1f) {
+                              finish();
+                              return;
+                          }
+                          float inv = 1f - t;
+                          returnT = 1f - inv * inv * inv;
+                      }
+                      if (overlay != null) {
+                          overlay.invalidate();
+                      }
+                      Choreographer.getInstance().postFrameCallback(this);
+                  } catch (Throwable t) {
+                      Xlog.e("frame failed", t);
+                      finish();
+                  }
+              }
+
+              /** Safety net: anything whose center left the screen is put back inside and stopped. */
+              private void keepInside() {
+                  final float ppm = Config.PPM;
+                  for (int i = 0; i < bodies.size() && i < icons.size(); i++) {
+                      Body b = bodies.get(i);
+                      IconScanner.Icon ic = icons.get(i);
+                      Vec2 p = b.getPosition();
+                      float x = p.x * ppm;
+                      float y = p.y * ppm;
+                      if (x >= 0f && x <= screenW && y >= 0f && y <= screenH) {
+                          continue;
+                      }
+                      float cx = Math.min(Math.max(x, ic.w / 2f), screenW - ic.w / 2f);
+                      float cy = Math.min(Math.max(y, ic.h / 2f), screenH - ic.h / 2f);
+                      b.setTransform(new Vec2(cx / ppm, cy / ppm), b.getAngle());
+                      b.setLinearVelocity(new Vec2(0f, 0f));
+                      b.setAngularVelocity(0f);
+                  }
+              }
+
+              /** Starts the animated return of all icons; the effect ends when the animation is done. */
+              void requestReturn() {
+                  beginReturn();
+              }
+
+              private void beginReturn() {
+                  if (returning) {
+                      return;
+                  }
+                  int n = icons.size();
+                  retX = new float[n];
+                  retY = new float[n];
+                  retA = new float[n];
+                  final float twoPi = (float) (Math.PI * 2.0);
+                  for (int i = 0; i < n; i++) {
+                      Vec2 p = bodies.get(i).getPosition();
+                      retX[i] = p.x * Config.PPM;
+                      retY[i] = p.y * Config.PPM;
+                      float a = bodies.get(i).getAngle() % twoPi;
+                      if (a > Math.PI) {
+                          a -= twoPi;
+                      } else if (a < -Math.PI) {
+                          a += twoPi;
+                      }
+                      retA[i] = a;
+                  }
+                  returnStartMs = SystemClock.uptimeMillis();
+                  returnT = 0f;
+                  returning = true;
+              }
+
+              /** Single cleanup path: restores real views, removes the overlay, reports completion. Idempotent. */
+              void finish() {
+                  if (finished) {
+                      return;
+                  }
+                  finished = true;
+                  try {
+                      Choreographer.getInstance().removeFrameCallback(this);
+                  } catch (Throwable ignored) {
+                  }
+                  if (overlay != null) {
+                      try {
+                          decor.removeView(overlay);
+                      } catch (Throwable ignored) {
+                      }
+                      overlay = null;
+                  }
+                  for (IconScanner.Icon ic : icons) {
+                      try {
+                          ic.view.setAlpha(ic.savedAlpha);
+                      } catch (Throwable ignored) {
+                      }
+                  }
+                  icons.clear();
+                  bodies.clear();
+                  world = null;
+                  callback.onFinished();
+              }
+
+              private void drawIcons(Canvas c) {
+                  if (finished) {
+                      return;
+                  }
+                  for (int i = 0; i < icons.size() && i < bodies.size(); i++) {
+                      IconScanner.Icon ic = icons.get(i);
+                      float x;
+                      float y;
+                      float a;
+                      if (!returning) {
+                          Vec2 p = bodies.get(i).getPosition();
+                          x = p.x * Config.PPM;
+                          y = p.y * Config.PPM;
+                          a = bodies.get(i).getAngle();
+                      } else {
+                          x = retX[i] + (ic.cx - retX[i]) * returnT;
+                          y = retY[i] + (ic.cy - retY[i]) * returnT;
+                          a = retA[i] * (1f - returnT);
+                      }
+                      c.save();
+                      c.translate(x, y);
+                      c.rotate((float) Math.toDegrees(a));
+                      c.drawBitmap(ic.bitmap, -ic.w / 2f, -ic.h / 2f, paint);
+                      c.restore();
+                  }
+              }
+
+              private final class OverlayView extends View {
+                  OverlayView(Context context) {
+                      super(context);
+                      setWillNotDraw(false);
+                  }
+
+                  @Override
+                  protected void onDraw(Canvas canvas) {
+                      drawIcons(canvas);
+                  }
+
+                  @Override
+                  public boolean onTouchEvent(MotionEvent event) {
+                      return true; // swallow touches: the real icons are hidden underneath
+                  }
+              }
+          }
+          __EOF__
+          mkdir -p 'app/src/main/java/com/hackingeverything/shakefall'
+          cat > 'app/src/main/java/com/hackingeverything/shakefall/IconScanner.java' <<'__EOF__'
+          package com.hackingeverything.shakefall;
+
+          import android.graphics.Bitmap;
+          import android.graphics.Canvas;
+          import android.graphics.Rect;
+          import android.view.View;
+          import android.view.ViewGroup;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /**
+           * Finds home screen icons by view class names.
+           *
+           * ASSUMPTION (not verified against the HiOS build): HiOS Launcher is derived from AOSP Launcher3, so
+           * icons are BubbleTextView / FolderIcon placed inside CellLayout / Hotseat. Class names referenced
+           * from XML layouts normally survive R8, which is why only these are matched.
+           * If nothing is found, dump() output goes to the LSPosed log so the real names can be read.
+           */
+          final class IconScanner {
+              private IconScanner() {
+              }
+
+              static final class Icon {
+                  final View view;
+                  final float savedAlpha;
+                  final Bitmap bitmap;
+                  final float cx;
+                  final float cy;
+                  final int w;
+                  final int h;
+
+                  Icon(View view, float savedAlpha, Bitmap bitmap, float cx, float cy, int w, int h) {
+                      this.view = view;
+                      this.savedAlpha = savedAlpha;
+                      this.bitmap = bitmap;
+                      this.cx = cx;
+                      this.cy = cy;
+                      this.w = w;
+                      this.h = h;
+                  }
+              }
+
+              static List<Icon> scan(View root, int originX, int originY, int max) {
+                  List<Icon> out = new ArrayList<>();
+                  walk(root, false, false, out, originX, originY, max, new Rect(), new int[2]);
+                  return out;
+              }
+
+              private static void walk(View v, boolean inGrid, boolean inFolder, List<Icon> out,
+                                       int ox, int oy, int max, Rect tmp, int[] loc) {
+                  if (out.size() >= max) {
+                      return;
+                  }
+                  if (v.getVisibility() != View.VISIBLE || v.getAlpha() < 0.01f) {
+                      return;
+                  }
+                  String name = v.getClass().getSimpleName();
+                  boolean folderIcon = name.contains("FolderIcon");
+                  if (inGrid && !inFolder && (name.contains("BubbleTextView") || folderIcon)) {
+                      tryAdd(v, out, ox, oy, tmp, loc);
+                      return;
+                  }
+                  if (!(v instanceof ViewGroup)) {
+                      return;
+                  }
+                  boolean grid = inGrid || name.contains("CellLayout") || name.contains("Hotseat")
+                          || name.contains("ShortcutAndWidgetContainer");
+                  boolean folder = inFolder || (name.startsWith("Folder") && !folderIcon);
+                  ViewGroup g = (ViewGroup) v;
+                  for (int i = 0; i < g.getChildCount(); i++) {
+                      walk(g.getChildAt(i), grid, folder, out, ox, oy, max, tmp, loc);
+                  }
+              }
+
+              private static void tryAdd(View v, List<Icon> out, int ox, int oy, Rect tmp, int[] loc) {
+                  int w = v.getWidth();
+                  int h = v.getHeight();
+                  if (w <= 0 || h <= 0) {
+                      return;
+                  }
+                  if (!v.getGlobalVisibleRect(tmp)) {
+                      return;
+                  }
+                  if (tmp.width() < w * 0.9f || tmp.height() < h * 0.9f) {
+                      return;
+                  }
+                  Bitmap bmp;
+                  try {
+                      bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                      v.draw(new Canvas(bmp));
+                  } catch (Throwable t) {
+                      return;
+                  }
+                  v.getLocationOnScreen(loc);
+                  out.add(new Icon(v, v.getAlpha(), bmp, loc[0] - ox + w / 2f, loc[1] - oy + h / 2f, w, h));
+              }
+
+              /** Text dump of the view tree (class names), capped, for the LSPosed log. */
+              static String dump(View root, int maxNodes) {
+                  StringBuilder sb = new StringBuilder();
+                  int[] count = {0};
+                  dumpRec(root, 0, sb, count, maxNodes);
+                  return sb.toString();
+              }
+
+              private static void dumpRec(View v, int depth, StringBuilder sb, int[] count, int maxNodes) {
+                  if (count[0] >= maxNodes) {
+                      return;
+                  }
+                  count[0]++;
+                  for (int i = 0; i < depth; i++) {
+                      sb.append(' ');
+                  }
+                  sb.append(v.getClass().getName())
+                          .append(" [").append(v.getWidth()).append('x').append(v.getHeight()).append(']')
+                          .append(v.getVisibility() == View.VISIBLE ? "" : " (not visible)")
+                          .append('\n');
+                  if (v instanceof ViewGroup) {
+                      ViewGroup g = (ViewGroup) v;
+                      for (int i = 0; i < g.getChildCount(); i++) {
+                          dumpRec(g.getChildAt(i), depth + 1, sb, count, maxNodes);
+                      }
+                  }
+              }
+          }
+          __EOF__
+          mkdir -p 'app/src/main/java/com/hackingeverything/shakefall'
+          cat > 'app/src/main/java/com/hackingeverything/shakefall/LauncherHook.java' <<'__EOF__'
+          package com.hackingeverything.shakefall;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+
+          import java.util.Map;
+          import java.util.WeakHashMap;
+
+          import de.robv.android.xposed.IXposedHookLoadPackage;
+          import de.robv.android.xposed.XC_MethodHook;
+          import de.robv.android.xposed.XposedHelpers;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+          /** Legacy Xposed entry point (assets/xposed_init). Active only inside Config.TARGET_PACKAGE. */
+          public class LauncherHook implements IXposedHookLoadPackage {
+
+              private static final Map<Activity, ShakeController> CONTROLLERS = new WeakHashMap<>();
+
+              @Override
+              public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+                  if (!Config.TARGET_PACKAGE.equals(lpparam.packageName)) {
+                      return;
+                  }
+                  Xlog.i("loaded in process " + lpparam.processName);
+                  try {
+                      XposedHelpers.findAndHookMethod(Activity.class, "onCreate", Bundle.class, new XC_MethodHook() {
+                          @Override
+                          protected void afterHookedMethod(MethodHookParam param) {
+                              ShakeController c = controller((Activity) param.thisObject);
+                              if (c != null) {
+                                  c.ensureReceiver();
+                              }
+                          }
+                      });
+                      XposedHelpers.findAndHookMethod(Activity.class, "onResume", new XC_MethodHook() {
+                          @Override
+                          protected void afterHookedMethod(MethodHookParam param) {
+                              ShakeController c = controller((Activity) param.thisObject);
+                              if (c != null) {
+                                  c.onResume();
+                              }
+                          }
+                      });
+                      XposedHelpers.findAndHookMethod(Activity.class, "onPause", new XC_MethodHook() {
+                          @Override
+                          protected void beforeHookedMethod(MethodHookParam param) {
+                              ShakeController c = controller((Activity) param.thisObject);
+                              if (c != null) {
+                                  c.onPause();
+                              }
+                          }
+                      });
+                      XposedHelpers.findAndHookMethod(Activity.class, "onDestroy", new XC_MethodHook() {
+                          @Override
+                          protected void beforeHookedMethod(MethodHookParam param) {
+                              Activity a = (Activity) param.thisObject;
+                              ShakeController c = controller(a);
+                              if (c != null) {
+                                  c.onDestroy();
+                                  CONTROLLERS.remove(a);
+                              }
+                          }
+                      });
+                  } catch (Throwable t) {
+                      Xlog.e("hooking failed", t);
+                  }
+              }
+
+              private static ShakeController controller(Activity a) {
+                  if (!isHomeActivity(a)) {
+                      return null;
+                  }
+                  ShakeController c = CONTROLLERS.get(a);
+                  if (c == null) {
+                      c = new ShakeController(a);
+                      CONTROLLERS.put(a, c);
+                      Xlog.i("controller attached to " + a.getClass().getName());
+                  }
+                  return c;
+              }
+
+              /** The home Activity: named "...Launcher" or started with the HOME category. */
+              private static boolean isHomeActivity(Activity a) {
+                  String simple = a.getClass().getSimpleName();
+                  if ("Launcher".equals(simple) || simple.endsWith("Launcher")) {
+                      return true;
+                  }
+                  Intent i = a.getIntent();
+                  return i != null && i.hasCategory(Intent.CATEGORY_HOME);
+              }
+          }
+          __EOF__
+          mkdir -p 'app/src/main/java/com/hackingeverything/shakefall'
+          cat > 'app/src/main/java/com/hackingeverything/shakefall/MainActivity.java' <<'__EOF__'
+          package com.hackingeverything.shakefall;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          /** Instructions plus a test button that triggers the effect without a 4 second shake. */
+          public class MainActivity extends Activity {
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  int pad = (int) (20 * getResources().getDisplayMetrics().density);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(pad, pad * 2, pad, pad);
+
+                  TextView title = new TextView(this);
+                  title.setText("ShakeFall");
+                  title.setTextSize(26f);
+                  root.addView(title);
+
+                  TextView body = new TextView(this);
+                  body.setPadding(0, pad / 2, 0, pad);
+                  body.setTextSize(16f);
+                  body.setText(
+                          "Модуль для LSPosed.\n\n"
+                          + "1. В LSPosed включи модуль ShakeFall.\n"
+                          + "2. В скоупе отметь HiOS Launcher (" + Config.TARGET_PACKAGE + "). SystemUI не нужен.\n"
+                          + "3. Остановка приложения HiOS Launcher (Настройки → Приложения) или перезагрузка.\n"
+                          + "4. На рабочем столе слегка встряхни телефон (около полусекунды): иконки упадут. "
+                          + "Ещё одна встряска вернёт их на место. Между встряхиваниями дай телефону полежать спокойно. "
+                          + "Выход с рабочего стола тоже возвращает всё на место.\n\n"
+                          + "Кнопка ниже ничего не трясёт: она отправляет сигнал лаунчеру. Нажми её и сразу "
+                          + "вернись на рабочий стол.");
+                  root.addView(body);
+
+                  Button test = new Button(this);
+                  test.setText("Проверить эффект без тряски");
+                  test.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          Intent i = new Intent(Config.ACTION_TRIGGER);
+                          i.setPackage(Config.TARGET_PACKAGE);
+                          sendBroadcast(i);
+                          Toast.makeText(MainActivity.this,
+                                  "Сигнал отправлен. Перейди на рабочий стол.", Toast.LENGTH_LONG).show();
+                      }
+                  });
+                  root.addView(test);
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(root);
+                  setContentView(scroll);
+              }
+          }
+          __EOF__
+          mkdir -p 'app/src/main/java/com/hackingeverything/shakefall'
+          cat > 'app/src/main/java/com/hackingeverything/shakefall/ShakeController.java' <<'__EOF__'
+          package com.hackingeverything.shakefall;
+
+          import android.app.Activity;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.hardware.Sensor;
+          import android.hardware.SensorEvent;
+          import android.hardware.SensorEventListener;
+          import android.hardware.SensorManager;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.SystemClock;
+
+          /**
+           * One per launcher home Activity. Main thread only.
+           * A light shake toggles the effect: first gesture drops the icons, next gesture sends them home.
+           */
+          final class ShakeController implements SensorEventListener, FallingIconsEffect.Callback {
+
+              private final Activity activity;
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private final float[] gravityOut = new float[2];
+              private final ShakeDetector detector = new ShakeDetector(
+                      Config.SHAKE_THRESHOLD, Config.SHAKE_DURATION_MS, Config.SHAKE_GAP_MS, Config.SHAKE_CALM_MS);
+
+              private SensorManager sensorManager;
+              private Sensor accelerometer;
+              private boolean resumed;
+              private boolean sensorRegistered;
+              private boolean receiverRegistered;
+              private FallingIconsEffect effect;
+              private long pendingUntil;
+
+              private boolean filterReady;
+              private float fx;
+              private float fy;
+
+              private final Runnable startRunnable = new Runnable() {
+                  @Override
+                  public void run() {
+                      startEffect();
+                  }
+              };
+
+              private final BroadcastReceiver triggerReceiver = new BroadcastReceiver() {
+                  @Override
+                  public void onReceive(Context context, Intent intent) {
+                      if (intent == null || !Config.ACTION_TRIGGER.equals(intent.getAction())) {
+                          return;
+                      }
+                      if (resumed) {
+                          startEffect();
+                      } else {
+                          pendingUntil = SystemClock.elapsedRealtime() + Config.PENDING_TRIGGER_MS;
+                      }
+                  }
+              };
+
+              ShakeController(Activity activity) {
+                  this.activity = activity;
+              }
+
+              void ensureReceiver() {
+                  if (receiverRegistered) {
+                      return;
+                  }
+                  try {
+                      IntentFilter filter = new IntentFilter(Config.ACTION_TRIGGER);
+                      if (Build.VERSION.SDK_INT >= 33) {
+                          activity.registerReceiver(triggerReceiver, filter, 2 /* Context.RECEIVER_EXPORTED */);
+                      } else {
+                          activity.registerReceiver(triggerReceiver, filter);
+                      }
+                      receiverRegistered = true;
+                  } catch (Throwable t) {
+                      Xlog.e("registerReceiver failed", t);
+                  }
+              }
+
+              void onResume() {
+                  ensureReceiver();
+                  resumed = true;
+                  detector.reset();
+                  filterReady = false;
+                  if (!sensorRegistered) {
+                      try {
+                          sensorManager = (SensorManager) activity.getSystemService(Context.SENSOR_SERVICE);
+                          accelerometer = sensorManager == null ? null
+                                  : sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+                          if (accelerometer != null) {
+                              sensorRegistered = sensorManager.registerListener(
+                                      this, accelerometer, SensorManager.SENSOR_DELAY_GAME);
+                          }
+                          if (!sensorRegistered) {
+                              Xlog.i("accelerometer not available");
+                          }
+                      } catch (Throwable t) {
+                          Xlog.e("sensor register failed", t);
+                      }
+                  }
+                  if (SystemClock.elapsedRealtime() < pendingUntil) {
+                      pendingUntil = 0L;
+                      main.postDelayed(startRunnable, 700L);
+                  }
+              }
+
+              void onPause() {
+                  resumed = false;
+                  detector.reset();
+                  main.removeCallbacks(startRunnable);
+                  if (sensorRegistered && sensorManager != null) {
+                      try {
+                          sensorManager.unregisterListener(this);
+                      } catch (Throwable ignored) {
+                      }
+                      sensorRegistered = false;
+                  }
+                  if (effect != null) {
+                      effect.finish(); // restores the real icons right away
+                  }
+              }
+
+              void onDestroy() {
+                  onPause();
+                  if (receiverRegistered) {
+                      try {
+                          activity.unregisterReceiver(triggerReceiver);
+                      } catch (Throwable ignored) {
+                      }
+                      receiverRegistered = false;
+                  }
+              }
+
+              private void startEffect() {
+                  if (!resumed || effect != null) {
+                      return;
+                  }
+                  if (!activity.getWindow().getDecorView().isAttachedToWindow()) {
+                      return;
+                  }
+                  FallingIconsEffect e = new FallingIconsEffect(activity, this);
+                  effect = e;
+                  if (!e.start()) {
+                      // start() already ran finish() -> onFinished(), which cleared "effect"
+                      effect = null;
+                  }
+              }
+
+              @Override
+              public void onFinished() {
+                  effect = null;
+                  detector.reset();
+              }
+
+              @Override
+              public void onSensorChanged(SensorEvent event) {
+                  float x = event.values[0];
+                  float y = event.values[1];
+                  float z = event.values[2];
+
+                  if (!filterReady) {
+                      fx = x;
+                      fy = y;
+                      filterReady = true;
+                  } else {
+                      fx += (x - fx) * 0.15f;
+                      fy += (y - fy) * 0.15f;
+                  }
+
+                  FallingIconsEffect e = effect;
+                  if (e != null) {
+                      ShakeMath.screenGravity(fx, fy, gravityOut);
+                      e.setGravity(gravityOut[0], gravityOut[1]);
+                  }
+                  if (!resumed) {
+                      return;
+                  }
+
+                  long now = SystemClock.elapsedRealtime();
+                  if (detector.update(now, ShakeMath.deviation(x, y, z))) {
+                      if (e == null) {
+                          startEffect();
+                      } else {
+                          e.requestReturn();
+                      }
+                  }
+              }
+
+              @Override
+              public void onAccuracyChanged(Sensor sensor, int accuracy) {
+              }
+          }
+          __EOF__
+          mkdir -p 'app/src/main/java/com/hackingeverything/shakefall'
+          cat > 'app/src/main/java/com/hackingeverything/shakefall/ShakeDetector.java' <<'__EOF__'
+          package com.hackingeverything.shakefall;
+
+          /**
+           * Detects one shake gesture: deviation above the threshold for at least durationMs, where gaps up to
+           * gapMs are tolerated. After construction, reset() and every detected gesture, the detector stays
+           * disarmed until the phone has been calm for calmMs, so one physical shake cannot fire twice.
+           * No Android dependencies; time is passed in.
+           */
+          final class ShakeDetector {
+              private static final long NONE = -1L;
+
+              private final float threshold;
+              private final long durationMs;
+              private final long gapMs;
+              private final long calmMs;
+
+              private boolean armed;
+              private long calmSince = NONE;
+              private long start = NONE;
+              private long last = NONE;
+
+              ShakeDetector(float threshold, long durationMs, long gapMs, long calmMs) {
+                  this.threshold = threshold;
+                  this.durationMs = durationMs;
+                  this.gapMs = gapMs;
+                  this.calmMs = calmMs;
+              }
+
+              void reset() {
+                  armed = false;
+                  calmSince = NONE;
+                  start = NONE;
+                  last = NONE;
+              }
+
+              /** @return true exactly once when a gesture completes. */
+              boolean update(long nowMs, float deviation) {
+                  boolean shaking = deviation >= threshold;
+                  if (!armed) {
+                      if (shaking) {
+                          calmSince = NONE;
+                      } else {
+                          if (calmSince == NONE) {
+                              calmSince = nowMs;
+                          }
+                          if (nowMs - calmSince >= calmMs) {
+                              armed = true;
+                              start = NONE;
+                          }
+                      }
+                      return false;
+                  }
+                  if (shaking) {
+                      last = nowMs;
+                      if (start == NONE) {
+                          start = nowMs;
+                      }
+                  } else if (start != NONE && nowMs - last > gapMs) {
+                      start = NONE;
+                  }
+                  if (start != NONE && nowMs - start >= durationMs) {
+                      reset();
+                      return true;
+                  }
+                  return false;
+              }
+          }
+          __EOF__
+          mkdir -p 'app/src/main/java/com/hackingeverything/shakefall'
+          cat > 'app/src/main/java/com/hackingeverything/shakefall/ShakeMath.java' <<'__EOF__'
+          package com.hackingeverything.shakefall;
+
+          /** Pure math, no Android dependencies, can be unit tested. Assumes the phone is in portrait. */
+          final class ShakeMath {
+              private ShakeMath() {
+              }
+
+              static final float G = 9.80665f;
+
+              /** How far the acceleration magnitude is from resting 1 g, in m/s^2. */
+              static float deviation(float x, float y, float z) {
+                  double mag = Math.sqrt((double) x * x + (double) y * y + (double) z * z);
+                  return Math.abs((float) mag - G);
+              }
+
+              /**
+               * Converts an accelerometer reading (device axes: x right, y up the screen) into a gravity vector
+               * in screen coordinates (x right, y down), in m/s^2.
+               * Held upright the result is (0, +g). Flat on a table the in-plane tilt vanishes, so the result
+               * blends back to "straight down" instead of floating.
+               */
+              static void screenGravity(float ax, float ay, float[] out) {
+                  float gx = -ax;
+                  float gy = ay;
+                  float len = (float) Math.sqrt((double) gx * gx + (double) gy * gy);
+                  float w = Math.min(1f, len / (G * 0.6f));
+                  float rx = gx * w;
+                  float ry = gy * w + G * (1f - w);
+                  float mag = (float) Math.sqrt((double) rx * rx + (double) ry * ry);
+                  float max = 2f * G;
+                  if (mag > max) {
+                      rx = rx * max / mag;
+                      ry = ry * max / mag;
+                  }
+                  out[0] = rx;
+                  out[1] = ry;
+              }
+          }
+          __EOF__
+          mkdir -p 'app/src/main/java/com/hackingeverything/shakefall'
+          cat > 'app/src/main/java/com/hackingeverything/shakefall/Xlog.java' <<'__EOF__'
+          package com.hackingeverything.shakefall;
+
+          import de.robv.android.xposed.XposedBridge;
+
+          /** Logging into the LSPosed log. Only call from code running inside the hooked process. */
+          final class Xlog {
+              private Xlog() {
+              }
+
+              static void i(String msg) {
+                  try {
+                      XposedBridge.log("[ShakeFall] " + msg);
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              static void e(String msg, Throwable t) {
+                  try {
+                      XposedBridge.log("[ShakeFall] " + msg);
+                      XposedBridge.log(t);
+                  } catch (Throwable ignored) {
+                  }
+              }
+          }
+          __EOF__
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/arrays.xml' <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string-array name="xposed_scope">
+                  <item>com.transsion.hilauncher</item>
+              </string-array>
+          </resources>
+          __EOF__
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/strings.xml' <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">ShakeFall</string>
+              <string name="xposed_description">Тряска телефона 4 секунды — иконки HiOS Launcher падают с физикой</string>
+          </resources>
+          __EOF__
+          cat > 'build.gradle' <<'__EOF__'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          __EOF__
+          cat > 'gradle.properties' <<'__EOF__'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          android.nonTransitiveRClass=true
+          __EOF__
+          cat > 'settings.gradle' <<'__EOF__'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'ShakeFall'
+          include ':app', ':xposed-stub'
+          __EOF__
+          mkdir -p 'xposed-stub'
+          cat > 'xposed-stub/build.gradle' <<'__EOF__'
+          plugins {
+              id 'java-library'
+          }
+          java {
+              sourceCompatibility = JavaVersion.VERSION_1_8
+              targetCompatibility = JavaVersion.VERSION_1_8
+          }
+          __EOF__
+          mkdir -p 'xposed-stub/src/main/java/de/robv/android/xposed'
+          cat > 'xposed-stub/src/main/java/de/robv/android/xposed/IXposedHookLoadPackage.java' <<'__EOF__'
+          package de.robv.android.xposed;
+
+          import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+          /** Compile-time stub of the legacy Xposed API. Real implementation is provided by LSPosed at runtime. */
+          public interface IXposedHookLoadPackage {
+              void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable;
+          }
+          __EOF__
+          mkdir -p 'xposed-stub/src/main/java/de/robv/android/xposed'
+          cat > 'xposed-stub/src/main/java/de/robv/android/xposed/XC_MethodHook.java' <<'__EOF__'
+          package de.robv.android.xposed;
+
+          import java.lang.reflect.Member;
+
+          /** Compile-time stub. */
+          public abstract class XC_MethodHook {
+              public XC_MethodHook() {
+              }
+
+              protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+              }
+
+              protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+              }
+
+              public static class MethodHookParam {
+                  public Member method;
+                  public Object thisObject;
+                  public Object[] args;
+              }
+
+              public class Unhook {
+              }
+          }
+          __EOF__
+          mkdir -p 'xposed-stub/src/main/java/de/robv/android/xposed'
+          cat > 'xposed-stub/src/main/java/de/robv/android/xposed/XposedBridge.java' <<'__EOF__'
+          package de.robv.android.xposed;
+
+          /** Compile-time stub. */
+          public final class XposedBridge {
+              private XposedBridge() {
+              }
+
+              public static void log(String text) {
+                  throw new UnsupportedOperationException("stub");
+              }
+
+              public static void log(Throwable t) {
+                  throw new UnsupportedOperationException("stub");
+              }
+          }
+          __EOF__
+          mkdir -p 'xposed-stub/src/main/java/de/robv/android/xposed'
+          cat > 'xposed-stub/src/main/java/de/robv/android/xposed/XposedHelpers.java' <<'__EOF__'
+          package de.robv.android.xposed;
+
+          /** Compile-time stub. */
+          public final class XposedHelpers {
+              private XposedHelpers() {
+              }
+
+              public static XC_MethodHook.Unhook findAndHookMethod(Class<?> clazz, String methodName,
+                                                                   Object... parameterTypesAndCallback) {
+                  throw new UnsupportedOperationException("stub");
+              }
+
+              public static XC_MethodHook.Unhook findAndHookMethod(String className, ClassLoader classLoader,
+                                                                   String methodName,
+                                                                   Object... parameterTypesAndCallback) {
+                  throw new UnsupportedOperationException("stub");
+              }
+          }
+          __EOF__
+          mkdir -p 'xposed-stub/src/main/java/de/robv/android/xposed/callbacks'
+          cat > 'xposed-stub/src/main/java/de/robv/android/xposed/callbacks/XC_LoadPackage.java' <<'__EOF__'
+          package de.robv.android.xposed.callbacks;
+
+          /** Compile-time stub. Only the members this module uses are declared. */
+          public abstract class XC_LoadPackage {
+              public static class LoadPackageParam {
+                  public String packageName;
+                  public String processName;
+                  public ClassLoader classLoader;
+                  public boolean isFirstApplication;
+              }
+          }
+          __EOF__
+          echo "project written:"
+          find . -type f | sort
 
       - uses: actions/setup-java@v4
         with:
@@ -32,13 +1251,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-          build-root-directory: src
+          build-root-directory: proj
 
       - name: Build debug APK
-        working-directory: src
+        working-directory: proj
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - uses: actions/upload-artifact@v4
         with:
           name: ShakeFall-apk
-          path: src/app/build/outputs/apk/debug/*.apk
+          path: proj/app/build/outputs/apk/debug/*.apk
